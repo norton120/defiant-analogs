@@ -142,3 +142,27 @@ prop, and the widget then renders as "Undefined Widget".
 
 To view the page on a screen, go to AvNav **Settings → Layout → `user.defiant`**
 and open dashboard page **4**. The active layout is saved per browser.
+
+### AvNav anchor depth alarm (`anchordepth` plugin)
+
+Source in `openplotter/avnav/plugins/anchordepth/`, installed on the Pi at
+`/home/pi/avnav/data/plugins/anchordepth/` (owned by `pi`; AvNav only picks up
+a new plugin on restart, and a restart drops the anchor watch, so save and
+restore it with `route/getleg` / `route/setleg`). AvNav names it
+`user-anchordepth`.
+
+- When an anchor watch starts, every open AvNav screen asks for a minimum
+  depth (`gps.depthBelowTransducer`, the same depth the dialog shows). A
+  **Depth** button on the map page changes it while anchored. The minimum
+  belongs to that anchoring: it is cleared when the watch stops or is restarted
+  at another spot.
+- Below the minimum for 30 s (short blips back above don't restart the timer)
+  raises the AvNav alarm `depth`, which runs the `klaxon` command with the
+  argument `depth`. `avnav-klaxon` (boatflix2 `audiopi/alarm/`) then posts to
+  audiopi `/alarm/depth`, which is in audiopi's Klaxon allowlist. The alarm
+  latches until stopped in AvNav and re-arms once depth is 0.3 m above the
+  minimum.
+- No depth data for 60 s while armed raises an info alarm `depthData` (no
+  Klaxon).
+- Delay, hysteresis, depth key and command are plugin settings on AvNav's
+  server page. State is kept in `state.json` next to the plugin.
