@@ -166,3 +166,18 @@ restore it with `route/getleg` / `route/setleg`). AvNav names it
   Klaxon).
 - Delay, hysteresis, depth key and command are plugin settings on AvNav's
   server page. State is kept in `state.json` next to the plugin.
+
+### anchor-guard (AvNav drops the anchor watch on restart)
+
+AvNav 20261102 loses an active anchor watch every time it starts (also after
+the Monday 04:00 weekly reboot): `readCurrentLeg` crashes on the anchor leg's
+`to`, which has no lat/lon, and AvNav then saves an empty leg. Until that is
+fixed upstream, `openplotter/anchor-guard/` (installed as
+`/usr/local/bin/anchor-guard` + `anchor-guard.service`, runs as `pi`) saves
+the active anchor watch and the anchordepth minimum to
+`/var/lib/anchor-guard/anchor.json` every 10 s and restores both through
+AvNav's `route/setleg` and the plugin API when avnav.service has restarted
+since the watch was last seen. A watch you stop yourself is forgotten, not
+restored. It also skips the restore if the saved watch is over 24 h old or
+the boat is more than 3x the radius (min 150 m) away. Log:
+`journalctl -u anchor-guard`.

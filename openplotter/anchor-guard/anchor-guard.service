@@ -1,0 +1,14 @@
+[Unit]
+Description=Restore the AvNav anchor watch after AvNav restarts (AvNav drops it on start)
+After=avnav.service network-online.target
+
+[Service]
+User=pi
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/local/bin/anchor-guard
+StateDirectory=anchor-guard
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

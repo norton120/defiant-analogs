@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""
+anchor-guard: put the AvNav anchor watch back after AvNav restarts.
+
+AvNav (20261102, still in upstream master 2026-12-07) drops an active anchor
+watch on every start: readCurrentLeg crashes on the anchor leg's lat-less "to"
+and the leg is treated as missing. This service keeps a copy of the active
+anchor watch (and the anchordepth plugin's minimum depth) and restores both
+when AvNav comes back without it.
+
+It restores only when avnav.service started AFTER the anchor watch was last
+seen active, so stopping the watch by hand is respected. It also skips the
+restore if the saved watch is older than MAX_AGE or the boat is far from it.
+"""
+import json
+import logging
+import math
+import os
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+AVNAV = os.environ.get('AVNAV_URL', 'http://localhost:8080')
+LEG_URL = AVNAV + '/viewer/avnav_navi.php/route/'
+DEPTH_URL = AVNAV + '/plugins/user-anchordepth/api/'
+GPS_URL = AVNAV + '/viewer/avnav_navi.php?request=gps'
+STATE = os.path.join(os.environ.get('STATE_DIRECTORY', '/var/lib/anchor-guard'), 'anchor.json')
+POLL = 10
+MAX_AGE = 24 * 3600       # don't restore a watch last seen longer ago than this
+MAX_DIST_FACTOR = 3       # don't restore if the boat is farther than 3x the radius (min 150 m)
+
+log = logging.getLogger('anchor-guard')
+
+
+def get_json(url, timeout=5):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.load(r)
+
+
+def avnav_started():
+    """epoch seconds when avnav.service last became active, or None"""
+    out = subprocess.run(['systemctl', 'show', 'avnav', '-p', 'ActiveState', '-p', 'ActiveEnterTimestamp',
+                          '--timestamp=unix'], capture_output=True, text=True).stdout
+    props = dict(l.split('=', 1) for l in out.splitlines() if '=' in l)
+    if props.get('ActiveState') != 'active':
+        return None
+    ts = props.get('ActiveEnterTimestamp', '').lstrip('@')
+    return float(ts) if ts else None
+
+
+def is_anchor(leg):
+    frm = (leg or {}).get('from') or {}
+    return leg is not None and leg.get('anchorDistance') is not None \
+        and frm.get('lat') is not None and frm.get('lon') is not None
+
+
+def distance_m(lat1, lon1, lat2, lon2):
+    dy = (lat1 - lat2) * 111195
+    dx = (lon1 - lon2) * 111195 * math.cos(math.radians((lat1 + lat2) / 2))
+    return math.hypot(dx, dy)
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def save_state(st):
+    tmp = STATE + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE)
+
+
+def clear_state():
+    try:
+        os.unlink(STATE)
+    except FileNotFoundError:
+        pass
+
+
+def min_depth_for(leg):
+    try:
+        st = get_json(DEPTH_URL + 'status')
+    except Exception:
+        return None
+    a = st.get('anchor') or {}
+    f = leg['from']
+    if a and abs(a.get('lat', 0) - f['lat']) < 1e-6 and abs(a.get('lon', 0) - f['lon']) < 1e-6:
+        return st.get('minDepth')
+    return None
+
+
+def restore(saved):
+    leg = saved['leg']
+    q = urllib.parse.urlencode({'leg': json.dumps(leg)})
+    rs = get_json(LEG_URL + 'setleg?' + q)
+    if rs.get('status') != 'OK':
+        raise RuntimeError('setleg: %s' % rs)
+    log.warning('restored anchor watch %.6f,%.6f radius %s m',
+                leg['from']['lat'], leg['from']['lon'], leg['anchorDistance'])
+    md = saved.get('minDepth')
+    if md is not None:
+        # the plugin needs a moment to see the restored leg (it polls every 1 s)
+        for _ in range(10):
+            time.sleep(1)
+            try:
+                st = get_json(DEPTH_URL + 'set?' + urllib.parse.urlencode({'minDepth': md}))
+                if st.get('status') == 'OK' and st.get('minDepth') == md:
+                    log.warning('restored anchor depth minimum %s m', md)
+                    break
+            except Exception:
+                pass
+        else:
+            log.error('could not restore anchor depth minimum %s m', md)
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s', stream=sys.stdout)
+    saved = load_state()
+    last_seen = saved.get('seen') if saved else None
+    log.info('started, saved watch: %s', 'yes' if saved else 'none')
+    while True:
+        try:
+            started = avnav_started()
+            leg = get_json(LEG_URL + 'getleg') if started else None
+        except Exception as e:
+            log.debug('avnav not reachable: %s', e)
+            time.sleep(POLL)
+            continue
+        if leg is None:
+            time.sleep(POLL)
+            continue
+        now = time.time()
+        if is_anchor(leg):
+            md = min_depth_for(leg)
+            if saved is None or saved['leg'] != leg or saved.get('minDepth') != md \
+                    or now - saved.get('seen', 0) > 600:
+                saved = {'leg': leg, 'minDepth': md, 'seen': now}
+                save_state(saved)
+                log.info('saved anchor watch %.6f,%.6f radius %s m, min depth %s',
+                         leg['from']['lat'], leg['from']['lon'], leg['anchorDistance'], md)
+            last_seen = now
+        elif saved is not None:
+            if last_seen is not None and started > last_seen:
+                age = now - saved['seen']
+                f = saved['leg']['from']
+                radius = float(saved['leg']['anchorDistance'])
+                try:
+                    gps = get_json(GPS_URL)
+                    dist = distance_m(gps['lat'], gps['lon'], f['lat'], f['lon'])
+                except Exception:
+                    dist = None  # no fix yet: wait for one
+                if age > MAX_AGE:
+                    log.warning('avnav restarted without the anchor watch, saved one is %.0f h old: not restoring',
+                                age / 3600)
+                    clear_state()
+                    saved = None
+                elif dist is None:
+                    log.info('avnav restarted without the anchor watch, waiting for a GPS fix')
+                elif dist > max(MAX_DIST_FACTOR * radius, 150):
+                    log.warning('avnav restarted without the anchor watch, boat is %.0f m from it: not restoring',
+                                dist)
+                    clear_state()
+                    saved = None
+                else:
+                    try:
+                        restore(saved)
+                        last_seen = time.time()
+                    except Exception as e:
+                        log.error('restore failed: %s', e)
+            else:
+                log.info('anchor watch stopped by user, forgetting it')
+                clear_state()
+                saved = None
+        time.sleep(POLL)
+
+
+if __name__ == '__main__':
+    main()
