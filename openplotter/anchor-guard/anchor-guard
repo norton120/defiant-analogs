@@ -26,7 +26,14 @@ AVNAV = os.environ.get('AVNAV_URL', 'http://localhost:8080')
 LEG_URL = AVNAV + '/viewer/avnav_navi.php/route/'
 DEPTH_URL = AVNAV + '/plugins/user-anchordepth/api/'
 GPS_URL = AVNAV + '/viewer/avnav_navi.php?request=gps'
-STATE = os.path.join(os.environ.get('STATE_DIRECTORY', '/var/lib/anchor-guard'), 'anchor.json')
+STATE_DIR = os.environ.get('STATE_DIRECTORY', '/var/lib/anchor-guard')
+STATE = os.path.join(STATE_DIR, 'anchor.json')
+# one JSON line per POLL while an anchor watch is active: position, heading,
+# depth, wind - the raw data for working out where the anchor is and what the
+# bottom looks like under the swing (see .claude/skills/anchor-check)
+SAMPLES = os.path.join(STATE_DIR, 'samples.jsonl')
+SAMPLES_MAX = 20 * 1024 * 1024
+SK_SELF = os.environ.get('SIGNALK_URL', 'http://localhost:3000') + '/signalk/v1/api/vessels/self'
 POLL = 10
 MAX_AGE = 24 * 3600       # don't restore a watch last seen longer ago than this
 MAX_DIST_FACTOR = 3       # don't restore if the boat is farther than 3x the radius (min 150 m)
@@ -84,6 +91,15 @@ def clear_state():
         pass
 
 
+def clear_samples():
+    """the anchorage is finished: drop its sample log"""
+    for p in (SAMPLES, SAMPLES + '.1'):
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            pass
+
+
 def min_depth_for(leg):
     try:
         st = get_json(DEPTH_URL + 'status')
@@ -94,6 +110,42 @@ def min_depth_for(leg):
     if a and abs(a.get('lat', 0) - f['lat']) < 1e-6 and abs(a.get('lon', 0) - f['lon']) < 1e-6:
         return st.get('minDepth')
     return None
+
+
+def _val(d, *path):
+    for p in path:
+        if not isinstance(d, dict):
+            return None
+        d = d.get(p)
+    return d.get('value') if isinstance(d, dict) else None
+
+
+def log_sample(leg, now):
+    """append one sample; never let a failure here affect the guard"""
+    try:
+        sk = get_json(SK_SELF, timeout=3)
+        pos = _val(sk, 'navigation', 'position') or {}
+        if pos.get('latitude') is None:
+            return
+        hdg = _val(sk, 'navigation', 'headingMagnetic')
+        var = _val(sk, 'navigation', 'magneticVariation')
+        rec = {
+            't': round(now, 1),
+            'lat': pos['latitude'], 'lon': pos['longitude'],
+            'hdg': round(math.degrees(hdg + (var or 0)) % 360, 1) if hdg is not None else None,
+            'depth': _val(sk, 'environment', 'depth', 'belowTransducer'),
+            'aws': _val(sk, 'environment', 'wind', 'speedApparent'),
+            'awa': _val(sk, 'environment', 'wind', 'angleApparent'),
+            'sog': _val(sk, 'navigation', 'speedOverGround'),
+            'anchor': [leg['from']['lat'], leg['from']['lon']],
+            'radius': leg.get('anchorDistance'),
+        }
+        if os.path.exists(SAMPLES) and os.path.getsize(SAMPLES) > SAMPLES_MAX:
+            os.replace(SAMPLES, SAMPLES + '.1')
+        with open(SAMPLES, 'a') as f:
+            f.write(json.dumps(rec) + '\n')
+    except Exception as e:
+        log.debug('sample failed: %s', e)
 
 
 def restore(saved):
@@ -146,6 +198,7 @@ def main():
                 log.info('saved anchor watch %.6f,%.6f radius %s m, min depth %s',
                          leg['from']['lat'], leg['from']['lon'], leg['anchorDistance'], md)
             last_seen = now
+            log_sample(leg, now)
         elif saved is not None:
             if last_seen is not None and started > last_seen:
                 age = now - saved['seen']
@@ -175,8 +228,9 @@ def main():
                     except Exception as e:
                         log.error('restore failed: %s', e)
             else:
-                log.info('anchor watch stopped by user, forgetting it')
+                log.info('anchor watch stopped by user, forgetting it and its samples')
                 clear_state()
+                clear_samples()
                 saved = None
         time.sleep(POLL)
 

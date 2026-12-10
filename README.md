@@ -181,3 +181,10 @@ since the watch was last seen. A watch you stop yourself is forgotten, not
 restored. It also skips the restore if the saved watch is over 24 h old or
 the boat is more than 3x the radius (min 150 m) away. Log:
 `journalctl -u anchor-guard`.
+
+While a watch is active it also appends one sample every 10 s (position,
+true heading, depth below transducer, apparent wind, SOG, anchor point and
+radius) to `/var/lib/anchor-guard/samples.jsonl`, about 1.6 MB a day, rotated
+to `samples.jsonl.1` at 20 MB. It is the raw data the `anchor-check` skill
+uses to locate the anchor and map the bottom under the swing. Stopping the
+watch yourself deletes it; AvNav restarts and moving the point keep it.
